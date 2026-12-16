@@ -22,6 +22,8 @@ use Tests\TestCase;
  */
 class HheePlanificacionTest extends TestCase
 {
+    use \Tests\Concerns\UsaCircuitoHheeDosNiveles;
+
     use RefreshDatabase;
 
     private Departamento $depto;

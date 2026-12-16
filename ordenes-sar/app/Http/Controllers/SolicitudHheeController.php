@@ -54,11 +54,20 @@ class SolicitudHheeController extends Controller
             'tipos_hora' => config('hhee.tipos_hora'),
             'sectores' => config('hhee.sectores'),
             'motivos' => config('hhee.motivos'),
+            // Motivos con los que las observaciones pasan a ser obligatorias.
+            'motivos_requieren_observacion' => config('hhee.motivos_requieren_observacion', []),
+            // Circuito de firmas: [{nivel, label, final}]. Cada solicitud trae
+            // en flags.niveles_circuito los que le tocan a su departamento.
+            'niveles' => HheeAprobadores::catalogoNiveles(),
+            // false: los niveles finales se firman en orden.
+            'finales_en_paralelo' => HheeAprobadores::finalesEnParalelo(),
             // De group leader para arriba (ver App\Support\HheePermisos): el
             // front oculta "Nueva solicitud" si es false.
             'puede_cargar' => HheePermisos::puedeCargar($user),
             'mis_niveles' => HheeAprobadores::nivelesGenerales($user),
             'es_contingencia' => HheeAprobadores::tieneRolContingenciaActivo($user),
+            // true si ve las solicitudes de TODOS los departamentos (pestaña "Todas" vs "De mi área").
+            'alcance_global' => HheeAprobadores::tieneAlcanceGlobal($user),
             'max_horas_por_empleado' => (float) config('hhee.max_horas_por_empleado'),
             'max_dias_planificacion' => (int) config('hhee.max_dias_planificacion', 62),
             'departamentos' => Departamento::query()->select('id', 'nombre')->orderBy('nombre')->get(),
@@ -575,10 +584,22 @@ class SolicitudHheeController extends Controller
     {
         $esSolicitante = (int) $solicitud->solicitante_id === (int) $user->id;
         $esBorrador = $solicitud->estado === HheeEstados::BORRADOR;
-        $nivelPendiente = HheeFlujo::nivelPendiente($solicitud);
+        $nivelesPendientes = HheeFlujo::nivelesPendientes($solicitud);
+        $nivelPendiente = $nivelesPendientes[0] ?? null;
         $puedeFirmar = HheeFlujo::puedeFirmar($solicitud, $user);
+        $nivelAFirmar = $puedeFirmar ? HheeFlujo::nivelAFirmar($solicitud, $user) : null;
 
         return [
+            // Niveles que faltan firmar (en la etapa final pueden ser varios a
+            // la vez) y cuál firmaría este usuario, para que el botón diga
+            // "Aprobar como Gerencia general" o "Aprobar por contingencia".
+            'niveles_pendientes' => $nivelesPendientes,
+            // Niveles por los que pasa ESTA solicitud según su departamento
+            // (ej. Calidad: [1, 3], sin gerencia general).
+            'niveles_circuito' => HheeAprobadores::nivelesDeCircuito((int) $solicitud->departamento_id),
+            'nivel_a_firmar' => $nivelAFirmar,
+            'nivel_a_firmar_label' => $nivelAFirmar ? HheeAprobadores::etiquetaNivel($nivelAFirmar) : null,
+            'firma_por_contingencia' => $nivelAFirmar ? HheeAprobadores::esContingencia($user, $nivelAFirmar, $solicitud) : false,
             'puede_editar' => $esBorrador && $esSolicitante,
             'puede_enviar' => $esBorrador && $esSolicitante && $solicitud->detalles->count() > 0,
             'puede_aprobar' => $puedeFirmar,

@@ -4,6 +4,7 @@ namespace App\Mail;
 
 use App\Models\SolicitudHhee;
 use App\Models\User;
+use App\Support\HheeAprobadores;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Queue\SerializesModels;
@@ -38,7 +39,7 @@ class HheePendienteFirmaMail extends Mailable
                 'solicitud' => $this->solicitud,
                 'actor' => $this->actor,
                 'nivel' => $this->nivel,
-                'etiquetaNivel' => $this->nivel === 1 ? 'Nivel 1' : 'Aprobación final',
+                'etiquetaNivel' => $this->nivel === 1 ? 'Firma de área' : 'Aprobación final (' . HheeAprobadores::etiquetaNivel($this->nivel) . ')',
             ]);
     }
 }

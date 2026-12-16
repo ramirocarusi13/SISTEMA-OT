@@ -9,7 +9,7 @@ import SolicitudHheeFilter from '../components/hhee/SolicitudHheeFilter';
 import ModalCrearSolicitudHhee from '../components/hhee/ModalCrearSolicitudHhee';
 import ModalDetalleSolicitudHhee from '../components/hhee/ModalDetalleSolicitudHhee';
 import { fetchCatalogosHhee, fetchSolicitudesHhee, fetchPendientesHhee } from '../Utils/hheeApi';
-import { getEstadoHheeInfo, formatearHoras, getSectoresHhee, getMotivosHhee, sectorOFallback } from '../Utils/hhee';
+import { getEstadoHheeInfo, formatearHoras, getSectoresHhee, getMotivosHhee, getMotivosConObservacionHhee, sectorOFallback } from '../Utils/hhee';
 
 const PAGE_SIZE_DEFAULT = 10;
 
@@ -167,7 +167,7 @@ const HorasExtras = () => {
     // backend acota el alcance (AlcanceHhee::aplicar), asi que un nivel 1 solo
     // ve las de su(s) departamento(s).
     const mostrarTabTodas = mostrarTabPendientes;
-    const alcanceTodasEsGlobal = !!catalogos?.es_contingencia || (catalogos?.mis_niveles || []).includes(2);
+    const alcanceTodasEsGlobal = catalogos?.alcance_global ?? !!catalogos?.es_contingencia;
 
     useEffect(() => {
         if (tabActiva === 'todas' && mostrarTabTodas) {
@@ -397,6 +397,7 @@ const HorasExtras = () => {
                 solicitud={null}
                 sectores={getSectoresHhee(catalogos)}
                 motivos={getMotivosHhee(catalogos)}
+                motivosConObservacion={getMotivosConObservacionHhee(catalogos)}
                 usuarios={catalogos?.usuarios || []}
                 maxHorasPorEmpleado={catalogos?.max_horas_por_empleado}
                 maxDiasPlanificacion={catalogos?.max_dias_planificacion}

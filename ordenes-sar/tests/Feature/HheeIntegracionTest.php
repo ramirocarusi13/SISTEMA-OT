@@ -28,6 +28,8 @@ use Tests\TestCase;
  */
 class HheeIntegracionTest extends TestCase
 {
+    use \Tests\Concerns\UsaCircuitoHheeDosNiveles;
+
     use RefreshDatabase;
 
     private const KEY_VALIDA = 'test-integracion-key-1234567890abcdef';

@@ -176,7 +176,7 @@ class HheeCargaMasivaTest extends TestCase
             $detalles[] = $this->detalle(['nombre' => "Empleado {$i}", 'motivo' => $motivo]);
         }
 
-        $respuesta = $this->postJson('/api/hhee/solicitudes', $this->payload($detalles));
+        $respuesta = $this->postJson('/api/hhee/solicitudes', $this->payload($detalles, ['observaciones' => 'Detalle del motivo Otros']));
         $respuesta->assertStatus(201);
         $respuesta->assertJsonPath('sector', 'Administración');
         $respuesta->assertJsonCount(count(config('hhee.motivos')), 'detalles');

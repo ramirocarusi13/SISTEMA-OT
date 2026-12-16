@@ -10,21 +10,30 @@
 // espeja ese cálculo en vivo (Utils/hhee.js::calcularHoras) solo para
 // mostrarle al usuario cuánto va a quedar, nunca se manda al servidor.
 //
-// Carga masiva: "Agregar desde nómina" (components/hhee/ModalNominaHhee.jsx)
-// suma de una vez a todos los empleados tildados de un sector con el mismo
-// motivo y horario; "Aplicar a todas las filas" pisa motivo/horario de toda
-// la tabla. El motivo es un desplegable fijo (catalogos.motivos).
+// Carga rápida (para no cargar el horario empleado por empleado):
+// - "Mismo horario y motivo para todos": lo que se elige ahí completa al
+//   instante las filas que no lo tengan, lo heredan las filas nuevas y los
+//   empleados que se suman desde la nómina; "Aplicar a todas" pisa toda la tabla.
+//   Atajos "+1 h ... +4 h" para el "hasta".
+// - "Agregar empleado" copia motivo y horario de la fila anterior.
+// - "Agregar desde nómina" (components/hhee/ModalNominaHhee.jsx) suma de una
+//   vez a todos los empleados tildados de un sector.
+// - "Copiar de una solicitud anterior" (o "Repetir solicitud" desde el
+//   detalle, prop `plantilla`): mismo personal, motivos y horarios; solo se
+//   elige la fecha.
+// El motivo es un desplegable fijo (catalogos.motivos); con "Otros" las
+// observaciones pasan a ser obligatorias (catalogos.motivos_requieren_observacion).
 //
 // Varios días ("desde/hasta"): solo al crear. Se elige un rango y los días de
 // la semana y el backend genera una solicitud por día con este mismo personal,
 // motivo y horario, todas en una misma planificación (ver
 // ordenes-sar/app/Support/HheeFlujo.php::planificar()). Después se pueden
 // enviar/firmar/anular todos los días juntos desde el detalle.
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Modal, DatePicker, Select, Input, Switch, TimePicker, Button, AutoComplete, Tooltip, Radio, Checkbox, message } from 'antd';
-import { PlusOutlined, DeleteOutlined, UserOutlined, TeamOutlined, IdcardOutlined } from '@ant-design/icons';
+import { PlusOutlined, DeleteOutlined, UserOutlined, TeamOutlined, IdcardOutlined, CopyOutlined, ExclamationCircleFilled } from '@ant-design/icons';
 import moment from 'moment';
-import { crearSolicitudHhee, actualizarSolicitudHhee, fetchNominaHhee, planificarHhee } from '../../Utils/hheeApi';
+import { crearSolicitudHhee, actualizarSolicitudHhee, fetchNominaHhee, planificarHhee, fetchSolicitudesHhee, fetchSolicitudHhee } from '../../Utils/hheeApi';
 import {
     calcularHoras,
     cruzaMedianocheHhee,
@@ -32,9 +41,11 @@ import {
     horaCorta,
     fechasPlanificadasHhee,
     fechaCortaConDia,
+    sumarHorasHhee,
     DIAS_SEMANA_HHEE,
     SECTORES_HHEE_FALLBACK,
     MOTIVOS_HHEE_FALLBACK,
+    MOTIVOS_CON_OBSERVACION_FALLBACK,
 } from '../../Utils/hhee';
 import ModalNominaHhee from './ModalNominaHhee';
 
@@ -72,22 +83,51 @@ const filaDesdeDetalle = (detalle) => ({
     hora_hasta: detalle.hora_hasta ? moment(horaCorta(detalle.hora_hasta), 'HH:mm') : null,
 });
 
+// Fila nueva a partir de un renglón de otra solicitud ("Repetir" / "Copiar de
+// una anterior"): mismo empleado, motivo, transporte y horario, sin id.
+const filaDesdePlantilla = (detalle) => ({
+    ...filaDesdeDetalle(detalle),
+    key: `copia-${detalle.id}-${Date.now()}-${contadorFilas++}`,
+    id: null,
+});
+
 // Una fila "en blanco" (la que arranca por defecto) se descarta al sumar
 // empleados desde la nómina, para no dejar una fila vacía arriba.
 const filaEnBlanco = (fila) => !fila.nombre.trim() && !fila.motivo && !fila.hora_desde && !fila.hora_hasta;
+
+// Atajos para el "hasta" del horario común: desde + N horas.
+const ATAJOS_HORAS = [1, 2, 3, 4];
+
+const usuarioLogueadoId = () => {
+    try {
+        return JSON.parse(localStorage.getItem('user') || 'null')?.id ?? null;
+    } catch {
+        return null;
+    }
+};
 
 const ModalCrearSolicitudHhee = ({
     open,
     onClose,
     solicitud,
+    plantilla = null,
     sectores = SECTORES_HHEE_FALLBACK,
     motivos = MOTIVOS_HHEE_FALLBACK,
+    motivosConObservacion = MOTIVOS_CON_OBSERVACION_FALLBACK,
     usuarios = [],
     maxHorasPorEmpleado = 12,
     maxDiasPlanificacion = 62,
     onSuccess,
 }) => {
     const esEdicion = !!solicitud;
+    const idObservaciones = useId();
+    const observacionesRef = useRef(null);
+    // El error de "observación obligatoria" se muestra recién después de
+    // intentar guardar (no de entrada, al elegir "Otros").
+    const [intentoGuardar, setIntentoGuardar] = useState(false);
+    // "Copiar de una solicitud anterior": últimas solicitudes propias.
+    const [anteriores, setAnteriores] = useState([]);
+    const [copiandoId, setCopiandoId] = useState(null);
     const [fechaHhee, setFechaHhee] = useState(null);
     // 'unica' = una solicitud para un día; 'rango' = planificación desde/hasta.
     const [modoFechas, setModoFechas] = useState('unica');
@@ -127,9 +167,21 @@ const ModalCrearSolicitudHhee = ({
     // que carga el solicitante es el sector del turno.
     const opcionesSector = sectores.length ? sectores : SECTORES_HHEE_FALLBACK;
 
+    // Copia cabecera y empleados de otra solicitud (sin la fecha: es lo único
+    // que cambia de un día a otro).
+    const aplicarPlantilla = (origen) => {
+        setSector(origen.sector && opcionesSector.includes(origen.sector) ? origen.sector : null);
+        setTurno(origen.turno || '');
+        setObservaciones(origen.observaciones || '');
+        setFilas((origen.detalles || []).length > 0
+            ? origen.detalles.map(filaDesdePlantilla)
+            : [nuevaFilaVacia()]);
+    };
+
     useEffect(() => {
         if (!open) return;
 
+        setFechaHhee(null);
         if (solicitud) {
             setFechaHhee(solicitud.fecha_hhee ? moment(solicitud.fecha_hhee) : null);
             setSector(solicitud.sector || null);
@@ -138,20 +190,49 @@ const ModalCrearSolicitudHhee = ({
             setFilas((solicitud.detalles || []).length > 0
                 ? solicitud.detalles.map(filaDesdeDetalle)
                 : [nuevaFilaVacia()]);
+        } else if (plantilla) {
+            aplicarPlantilla(plantilla);
         } else {
-            setFechaHhee(null);
             setSector(null);
             setTurno('');
             setObservaciones('');
             setFilas([nuevaFilaVacia()]);
         }
+        setIntentoGuardar(false);
+        setCopiandoId(null);
         setModoFechas('unica');
         setRango(null);
         setDiasSemana(DIAS_HABILES);
         setMasivoMotivo(null);
         setMasivoDesde(null);
         setMasivoHasta(null);
-    }, [open, solicitud]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [open, solicitud, plantilla]);
+
+    // Últimas solicitudes propias para "Copiar de una solicitud anterior"
+    // (solo al crear y sin plantilla: con "Repetir" ya viene todo cargado).
+    useEffect(() => {
+        if (!open || esEdicion || plantilla) return undefined;
+        const usuarioId = usuarioLogueadoId();
+        if (!usuarioId) return undefined;
+        let cancelado = false;
+        fetchSolicitudesHhee({ solicitante_id: usuarioId, per_page: 15 }).then(({ ok, data }) => {
+            if (!cancelado) setAnteriores(ok ? (data?.data || []) : []);
+        });
+        return () => { cancelado = true; };
+    }, [open, esEdicion, plantilla]);
+
+    const copiarDeAnterior = async (id) => {
+        setCopiandoId(id);
+        const { ok, data, error } = await fetchSolicitudHhee(id);
+        if (!ok || !data) {
+            setCopiandoId(null);
+            message.error(error || 'No se pudo cargar la solicitud a copiar.');
+            return;
+        }
+        aplicarPlantilla(data);
+        message.success(`Copiados ${(data.detalles || []).length} empleados de la solicitud N° ${id}. Elegí la fecha y revisá.`);
+    };
 
     const esRango = !esEdicion && modoFechas === 'rango';
     const fechasRango = useMemo(
@@ -192,14 +273,50 @@ const ModalCrearSolicitudHhee = ({
         return [...deNomina, ...deUsuarios];
     }, [nomina.empleados, usuarios]);
 
-    const agregarFila = () => setFilas((prev) => [...prev, nuevaFilaVacia()]);
+    // La fila nueva hereda motivo y horario: del "mismo horario para todos" si
+    // está completo, si no de la última fila. Así se carga solo el nombre.
+    const agregarFila = () => setFilas((prev) => {
+        const ultima = prev[prev.length - 1];
+        return [...prev, {
+            ...nuevaFilaVacia(),
+            motivo: masivoMotivo || ultima?.motivo || null,
+            hora_desde: masivoDesde || ultima?.hora_desde || null,
+            hora_hasta: masivoHasta || ultima?.hora_hasta || null,
+        }];
+    });
 
+    // Los empleados que llegan de la nómina sin motivo/horario toman los del
+    // "mismo horario para todos".
     const agregarDesdeNomina = (nuevas) => {
-        setFilas((prev) => [...prev.filter((fila) => !filaEnBlanco(fila)), ...nuevas]);
+        const completadas = nuevas.map((fila) => ({
+            ...fila,
+            motivo: fila.motivo || masivoMotivo || null,
+            hora_desde: fila.hora_desde || masivoDesde || null,
+            hora_hasta: fila.hora_hasta || masivoHasta || null,
+        }));
+        setFilas((prev) => [...prev.filter((fila) => !filaEnBlanco(fila)), ...completadas]);
     };
 
-    // Carga masiva de horas: aplica a TODAS las filas lo que se haya completado
-    // (motivo y/o horario). Lo que quede vacío no se toca.
+    // "Mismo horario y motivo para todos": al elegir un valor se completa al
+    // instante en las filas que todavía no lo tienen (no pisa lo ya cargado;
+    // para eso está "Aplicar a todas").
+    const completarVacias = (campo, valor) => {
+        if (!valor) return;
+        setFilas((prev) => prev.map((fila) => (fila[campo] ? fila : { ...fila, [campo]: valor })));
+    };
+    const cambiarMasivoMotivo = (valor) => { setMasivoMotivo(valor); completarVacias('motivo', valor); };
+    const cambiarMasivoDesde = (valor) => { setMasivoDesde(valor); completarVacias('hora_desde', valor); };
+    const cambiarMasivoHasta = (valor) => { setMasivoHasta(valor); completarVacias('hora_hasta', valor); };
+    const atajoHasta = (horas) => {
+        if (!masivoDesde) {
+            message.info('Elegí primero el "desde".');
+            return;
+        }
+        cambiarMasivoHasta(sumarHorasHhee(masivoDesde, horas));
+    };
+
+    // Pisa en TODAS las filas lo que se haya completado (motivo y/o horario).
+    // Lo que quede vacío no se toca.
     const aplicarATodas = () => {
         if (!masivoMotivo && !masivoDesde && !masivoHasta) {
             message.info('Completá el motivo y/o el horario a aplicar.');
@@ -220,6 +337,12 @@ const ModalCrearSolicitudHhee = ({
         fila.hora_hasta ? fila.hora_hasta.format('HH:mm') : null
     );
 
+    // Motivo "Otros" (o el que configure el backend) -> observaciones obligatorias.
+    const motivosQueExigen = [...new Set(filas.map((f) => f.motivo).filter((m) => motivosConObservacion.includes(m)))];
+    const observacionObligatoria = motivosQueExigen.length > 0;
+    const faltaObservacion = observacionObligatoria && !observaciones.trim();
+    const mostrarErrorObservacion = intentoGuardar && faltaObservacion;
+
     const validar = () => {
         if (esRango) {
             if (!rango?.[0] || !rango?.[1]) return 'Indicá el rango de fechas (desde y hasta).';
@@ -231,6 +354,7 @@ const ModalCrearSolicitudHhee = ({
         }
         if (!sector) return 'Debe seleccionar un sector.';
         if (filas.length === 0) return 'Debe agregar al menos un empleado.';
+        if (faltaObservacion) return `Con el motivo "${motivosQueExigen.join('" / "')}" las observaciones son obligatorias: explicá el motivo.`;
 
         for (let i = 0; i < filas.length; i += 1) {
             const fila = filas[i];
@@ -274,9 +398,12 @@ const ModalCrearSolicitudHhee = ({
     });
 
     const enviarFormulario = async (enviar) => {
+        setIntentoGuardar(true);
         const errorValidacion = validar();
         if (errorValidacion) {
             message.error(errorValidacion);
+            // Llevar el foco al campo que falta, así se lee su error.
+            if (faltaObservacion && sector && fechaOk()) observacionesRef.current?.focus();
             return;
         }
 
@@ -306,7 +433,16 @@ const ModalCrearSolicitudHhee = ({
         }
     };
 
+    const fechaOk = () => (esRango ? !!(rango?.[0] && rango?.[1]) : !!fechaHhee);
+
     const confirmarEnvio = () => {
+        // Validar antes de pedir confirmación (si falta algo, no tiene sentido
+        // preguntar "¿Confirma el envío?").
+        const errorValidacion = validar();
+        if (errorValidacion) {
+            enviarFormulario(true);
+            return;
+        }
         Modal.confirm({
             title: 'Enviar a aprobación',
             content: esRango
@@ -346,7 +482,9 @@ const ModalCrearSolicitudHhee = ({
 
     return (
         <Modal
-            title={esEdicion ? `Editar solicitud N° ${solicitud.id}` : 'Nueva solicitud de horas extras'}
+            title={esEdicion
+                ? `Editar solicitud N° ${solicitud.id}`
+                : plantilla ? `Nueva solicitud (copia de la N° ${plantilla.id})` : 'Nueva solicitud de horas extras'}
             open={open}
             onCancel={cerrar}
             maskClosable={false}
@@ -356,6 +494,24 @@ const ModalCrearSolicitudHhee = ({
             destroyOnClose
         >
             <div className="hhee-card">
+            {!esEdicion && !plantilla && anteriores.length > 0 && (
+                <div className="hhee-copiar-anterior">
+                    <label className="form-label" htmlFor="hhee-copiar-anterior">
+                        <CopyOutlined /> Copiar de una solicitud anterior
+                    </label>
+                    <Select
+                        id="hhee-copiar-anterior"
+                        placeholder="Mismo personal, motivos y horarios — solo cambiás la fecha"
+                        value={copiandoId}
+                        onChange={copiarDeAnterior}
+                        options={anteriores.map((s) => ({
+                            value: s.id,
+                            label: `N° ${s.id} · ${moment(s.fecha_hhee).format('DD/MM/YYYY')} · ${s.sector || 'Sin sector'} · ${s.total_empleados ?? '?'} empleado${s.total_empleados === 1 ? '' : 's'}`,
+                        }))}
+                        style={{ width: '100%' }}
+                    />
+                </div>
+            )}
             {!esEdicion && (
                 <div className="hhee-modo-fechas">
                     <Radio.Group
@@ -450,15 +606,37 @@ const ModalCrearSolicitudHhee = ({
             )}
 
             <div className="form-field" style={{ marginTop: 12 }}>
-                <label className="form-label" htmlFor="hhee-observaciones">Observaciones</label>
+                <label className="form-label" htmlFor="hhee-observaciones">
+                    Observaciones
+                    {observacionObligatoria && (
+                        <>
+                            {' '}<span aria-hidden="true" className="hhee-requerido">*</span>
+                            <span className="hhee-requerido-nota"> (obligatoria por el motivo “{motivosQueExigen.join('” / “')}”)</span>
+                        </>
+                    )}
+                </label>
                 <TextArea
                     id="hhee-observaciones"
+                    ref={observacionesRef}
                     rows={2}
                     maxLength={1000}
                     value={observaciones}
                     onChange={(e) => setObservaciones(e.target.value)}
-                    placeholder="Observaciones generales de la solicitud (opcional)"
+                    required={observacionObligatoria}
+                    aria-required={observacionObligatoria}
+                    aria-invalid={mostrarErrorObservacion}
+                    // El mensaje de error se vincula solo mientras se muestra.
+                    aria-describedby={mostrarErrorObservacion ? idObservaciones : undefined}
+                    status={mostrarErrorObservacion ? 'error' : undefined}
+                    placeholder={observacionObligatoria
+                        ? 'Explicá el motivo de las horas extras'
+                        : 'Observaciones generales de la solicitud (opcional)'}
                 />
+                {mostrarErrorObservacion && (
+                    <p id={idObservaciones} className="hhee-error-campo">
+                        <ExclamationCircleFilled role="img" aria-label="Error" /> Con el motivo “{motivosQueExigen.join('” / “')}” tenés que explicar el motivo en las observaciones.
+                    </p>
+                )}
             </div>
             </div>
 
@@ -479,20 +657,27 @@ const ModalCrearSolicitudHhee = ({
                 </div>
             </div>
 
-            <div className="hhee-masivo">
-                <span className="hhee-masivo-titulo">Aplicar a todas las filas</span>
+            <div className="hhee-masivo" role="group" aria-labelledby="hhee-masivo-titulo">
+                <span className="hhee-masivo-titulo" id="hhee-masivo-titulo">Mismo horario y motivo para todos</span>
                 <Select
                     placeholder="Motivo"
                     value={masivoMotivo}
-                    onChange={setMasivoMotivo}
+                    onChange={cambiarMasivoMotivo}
                     allowClear
                     options={motivos.map((m) => ({ value: m, label: m }))}
                     style={{ minWidth: 180 }}
-                    aria-label="Motivo para todas las filas"
+                    aria-label="Motivo para todos"
                 />
-                <TimePicker placeholder="Desde" value={masivoDesde} onChange={setMasivoDesde} format="HH:mm" minuteStep={5} aria-label="Desde para todas las filas" />
-                <TimePicker placeholder="Hasta" value={masivoHasta} onChange={setMasivoHasta} format="HH:mm" minuteStep={5} aria-label="Hasta para todas las filas" />
-                <Button onClick={aplicarATodas}>Aplicar</Button>
+                <TimePicker placeholder="Desde" value={masivoDesde} onChange={cambiarMasivoDesde} format="HH:mm" minuteStep={5} aria-label="Desde para todos" />
+                <TimePicker placeholder="Hasta" value={masivoHasta} onChange={cambiarMasivoHasta} format="HH:mm" minuteStep={5} aria-label="Hasta para todos" />
+                <span className="hhee-atajos-horas" role="group" aria-label="Hasta = desde más">
+                    {ATAJOS_HORAS.map((h) => (
+                        <Button key={h} size="small" onClick={() => atajoHasta(h)} disabled={!masivoDesde}>+{h} h</Button>
+                    ))}
+                </span>
+                <Tooltip title="Pisa el motivo y el horario de TODAS las filas, aunque ya tengan otro">
+                    <Button onClick={aplicarATodas}>Aplicar a todas</Button>
+                </Tooltip>
             </div>
 
             <div className="hhee-tabla-scroll">
@@ -675,6 +860,9 @@ const ModalCrearSolicitudHhee = ({
                 legajosCargados={filas.map((f) => f.legajo)}
                 nombresCargados={filas.filter((f) => !f.legajo).map((f) => f.nombre)}
                 maxHorasPorEmpleado={maxHorasPorEmpleado}
+                motivoInicial={masivoMotivo || filas[filas.length - 1]?.motivo || null}
+                desdeInicial={masivoDesde || filas[filas.length - 1]?.hora_desde || null}
+                hastaInicial={masivoHasta || filas[filas.length - 1]?.hora_hasta || null}
                 onAgregar={agregarDesdeNomina}
             />
         </Modal>

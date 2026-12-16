@@ -40,6 +40,8 @@ use Tests\TestCase;
  */
 class HheeCircuitoTest extends TestCase
 {
+    use \Tests\Concerns\UsaCircuitoHheeDosNiveles;
+
     use RefreshDatabase;
 
     // =========================================================================
@@ -864,7 +866,7 @@ class HheeCircuitoTest extends TestCase
         $catalogos->assertStatus(200);
         // Debe reflejar config('hhee.sectores') tal cual.
         $catalogos->assertJsonPath('sectores', ['Administración', 'Calidad', 'Corte', 'Costura', 'Mantenimiento', 'PC', 'Staff']);
-        $catalogos->assertJsonPath('motivos', ['Nuevo proyecto', 'Mantenimiento', 'Reparaciones', 'Stock / volumen']);
+        $catalogos->assertJsonPath('motivos', ['Nuevo proyecto', 'Mantenimiento', 'Reparaciones', 'Stock / volumen', 'Otros']);
         $catalogos->assertJsonPath('puede_cargar', true);
     }
 

@@ -22,6 +22,11 @@ const ModalNominaHhee = ({
     legajosCargados = [],
     nombresCargados = [],
     maxHorasPorEmpleado = 12,
+    // Motivo y horario con los que arranca (los del "mismo horario para
+    // todos" del formulario o los de la última fila), para no retipearlos.
+    motivoInicial = null,
+    desdeInicial = null,
+    hastaInicial = null,
     onAgregar,
 }) => {
     const [departamento, setDepartamento] = useState(TODOS);
@@ -50,11 +55,12 @@ const ModalNominaHhee = ({
         setDepartamento(coincide ? coincide.nombre : TODOS);
         setBusqueda('');
         setSeleccion([]);
-        setMotivo(null);
-        setHoraDesde(null);
-        setHoraHasta(null);
+        setMotivo(motivoInicial && motivos.includes(motivoInicial) ? motivoInicial : null);
+        setHoraDesde(desdeInicial);
+        setHoraHasta(hastaInicial);
         setTransporte(false);
         setLocalidad('');
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [open, sectorSugerido, departamentos]);
 
     const legajosYa = useMemo(() => new Set(legajosCargados.filter(Boolean).map(String)), [legajosCargados]);

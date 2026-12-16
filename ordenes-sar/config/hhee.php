@@ -10,16 +10,29 @@ return [
     |--------------------------------------------------------------------------
     |
     | Matriz nivel -> roles que pueden firmar ese nivel (hhee_roles_aprobacion.rol).
-    | AMBOS niveles respetan departamento_id de la fila en hhee_roles_aprobacion:
-    | NULL = alcance global, un id concreto = solo ese departamento. Así pueden
-    | convivir finales "de área" (ej. una última firma solo para ciertos
-    | departamentos) con finales globales como gerencia general.
+    | TODOS los niveles respetan departamento_id de la fila en
+    | hhee_roles_aprobacion: NULL = alcance global, un id concreto = solo ese
+    | departamento.
     |
-    | El módulo asume EXACTAMENTE 2 niveles de aprobación (ver
-    | hhee_aprobaciones.nivel, tinyint 1|2, y hhee_solicitudes.estado:
-    | pendiente_nivel1 / pendiente_final): agregar un tercer nivel acá NO
-    | alcanza, hay que revisar también App\Support\HheeFlujo::nivelPendiente()
-    | y la migración de hhee_aprobaciones (UNIQUE por solicitud_id+nivel).
+    | Circuito, EN ORDEN (cada firma espera a la anterior):
+    |   1. Firma de área: el gerente del departamento de quien carga.
+    |   2. Gerencia general: Juan Salinas (rol 'aprobador_final', global).
+    |   3. Gerencia de RRHH: Martín La Forgia (rol 'gerencia_general', global;
+    |      el nombre del rol quedó de un circuito anterior).
+    |
+    | Por departamento (ver 'niveles_omitidos_por_departamento'):
+    |   - Producción, Mantenimiento, PC (y el resto): gerente -> Juan -> Martín.
+    |   - Calidad: Florencia Civitate (gerente) -> Martín.
+    |   - RRHH: Martín La Forgia (gerente). Firma una sola vez: su firma de
+    |     área cubre también la de RRHH (ver HheeFlujo::firmasAutomaticas()).
+    |   - Finanzas: Cintia Sánchez (gerente) -> Martín.
+    |
+    | Las personas se asignan con: php artisan hhee:circuito-aprobacion
+    | (ver App\Console\Commands\HheeCircuitoAprobacion).
+    |
+    | Estados: pendiente_nivel1 (falta el área) y pendiente_final (falta al
+    | menos una firma final). Con 'niveles_finales' de un solo nivel el módulo
+    | se comporta como el circuito viejo de 2 firmas.
     |
     | NO hardcodear estos roles en controllers: usar App\Support\HheeAprobadores
     | (única fuente de verdad de autorización de firmas).
@@ -28,7 +41,38 @@ return [
 
     'niveles' => [
         1 => ['jefe', 'gerente_area'],
-        2 => ['gerencia_general', 'rrhh', 'presidencia'],
+        2 => ['aprobador_final'],
+        3 => ['gerencia_general', 'rrhh', 'presidencia'],
+    ],
+
+    // Niveles de la etapa "aprobación final" (estado pendiente_final), en el
+    // orden en que se firman. El último (gerencia de RRHH) solo se firma de
+    // forma automática si quien acaba de firmar el nivel anterior es también
+    // su aprobador y no es el solicitante (ver HheeFlujo::firmasAutomaticas()).
+    'niveles_finales' => [2, 3],
+
+    // false (default): los niveles finales se firman EN ORDEN, cada uno
+    // después del anterior. true: se habilitan todos juntos cuando firma el
+    // área y se firman en cualquier orden.
+    'finales_en_paralelo' => false,
+
+    // nivel -> departamentos (por nombre; sin importar mayúsculas ni tildes)
+    // que NO pasan por ese nivel. Juan Salinas no firma las de Calidad, RRHH
+    // ni Finanzas: después del gerente va directo a Martín La Forgia.
+    'niveles_omitidos_por_departamento' => [
+        2 => ['Calidad', 'QC', 'RRHH', 'Recursos Humanos', 'Finanzas'],
+    ],
+
+    // Niveles en los que un aprobador asignado a un departamento REEMPLAZA a
+    // los globales para ese departamento. Hoy ninguno (Calidad ya no tiene un
+    // aprobador final propio: saltea el nivel 2).
+    'niveles_reemplazo_departamental' => [],
+
+    // Etiqueta de cada nivel para el front, mails y avisos.
+    'niveles_labels' => [
+        1 => 'Firma de área',
+        2 => 'Gerencia general',
+        3 => 'Gerencia de RRHH',
     ],
 
     // Rol "comodín" que puede firmar CUALQUIER nivel pendiente (ver
@@ -42,7 +86,8 @@ return [
     'roles_labels' => [
         'jefe' => 'Jefe',
         'gerente_area' => 'Gerente de área',
-        'gerencia_general' => 'Gerencia general',
+        'aprobador_final' => 'Gerencia general',
+        'gerencia_general' => 'Gerencia de RRHH',
         'rrhh' => 'RRHH',
         'presidencia' => 'Presidencia',
         'contingencia' => 'Contingencia',
@@ -114,7 +159,11 @@ return [
     |
     */
 
-    'motivos' => ['Nuevo proyecto', 'Mantenimiento', 'Reparaciones', 'Stock / volumen'],
+    'motivos' => ['Nuevo proyecto', 'Mantenimiento', 'Reparaciones', 'Stock / volumen', 'Otros'],
+
+    // Motivos que obligan a completar las observaciones de la solicitud (para
+    // explicar el motivo). Ver HheeFlujo::validarObservacionesPorMotivo().
+    'motivos_requieren_observacion' => ['Otros'],
 
     /*
     |--------------------------------------------------------------------------

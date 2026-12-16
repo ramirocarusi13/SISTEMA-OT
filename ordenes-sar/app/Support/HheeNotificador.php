@@ -20,7 +20,8 @@ use Illuminate\Support\Collection;
  *
  * Matriz de notificaciones:
  * - enviar          -> campana+mail a aprobadores N1 del depto; campana al solicitante.
- * - aprobar N1      -> campana+mail a aprobadores N2; campana al solicitante.
+ * - aprobar N1      -> campana+mail a TODOS los aprobadores finales (en paralelo); campana al solicitante.
+ * - aprobar un final (falta otro) -> campana al solicitante.
  * - aprobar final   -> campana+mail al solicitante; campana al aprobador N1.
  * - rechazar        -> campana+mail al solicitante; campana a quienes ya firmaron.
  * - anular          -> campana a aprobadores del nivel pendiente.
@@ -118,16 +119,53 @@ class HheeNotificador
             return;
         }
 
-        $aprobadoresN2 = HheeAprobadores::aprobadoresDeNivel(2, $solicitud->departamento_id);
+        // Si las firmas automáticas ya completaron todo, el aviso lo da
+        // notificarAprobadaFinal().
+        if ($solicitud->estado !== HheeEstados::PENDIENTE_FINAL) {
+            return;
+        }
 
-        self::campana($aprobadoresN2, $actor, $solicitud, self::mensajePendiente($solicitud, 2), $estadoAnterior, $esContingencia);
-        self::mail($aprobadoresN2, $actor, fn () => new HheePendienteFirmaMail($solicitud, $actor, 2));
+        // Se avisa a quien tiene que firmar ahora: el próximo nivel final
+        // (ej. Juan Salinas, o Martín La Forgia en Calidad). Con finales en
+        // paralelo, a todos los que faltan.
+        self::avisarPendientes($solicitud, $actor, $esContingencia, $estadoAnterior);
 
         self::campana(
             collect([$solicitud->solicitante]),
             $actor,
             $solicitud,
-            "Tu solicitud HHEE #{$solicitud->id} fue aprobada en nivel 1 y sigue en aprobación final.",
+            "Tu solicitud HHEE #{$solicitud->id} fue aprobada en nivel 1 (firma de área) y sigue en aprobación final.",
+            $estadoAnterior,
+            $esContingencia
+        );
+    }
+
+    /**
+     * Firmó uno de los niveles finales y todavía falta otro: "pendiente de tu
+     * firma" (campana + mail) a quien firma ahora (con finales en orden: ej.
+     * firmó Juan Salinas, le toca a Martín La Forgia) y aviso (solo campana)
+     * al solicitante con lo que falta.
+     */
+    public static function notificarAprobacionParcial(SolicitudHhee $solicitud, User $actor, bool $esContingencia, int $nivel, string $estadoAnterior): void
+    {
+        if (self::diferir('notificarAprobacionParcial', fn () => self::notificarAprobacionParcial($solicitud, $actor, $esContingencia, $nivel, $estadoAnterior))) {
+            return;
+        }
+
+        // En paralelo, los que faltan ya fueron avisados cuando firmó el área.
+        if (!HheeAprobadores::finalesEnParalelo()) {
+            self::avisarPendientes($solicitud, $actor, $esContingencia, $estadoAnterior);
+        }
+
+        $faltan = collect(HheeFlujo::nivelesPendientes($solicitud))
+            ->map(fn ($n) => HheeAprobadores::etiquetaNivel($n))
+            ->implode(' y ');
+
+        self::campana(
+            collect([$solicitud->solicitante]),
+            $actor,
+            $solicitud,
+            "Tu solicitud HHEE #{$solicitud->id} fue firmada por {$actor->name}. Falta: {$faltan}.",
             $estadoAnterior,
             $esContingencia
         );
@@ -205,19 +243,21 @@ class HheeNotificador
             return;
         }
 
-        $nivelPendiente = match ($estadoAnterior) {
-            HheeEstados::PENDIENTE_NIVEL1 => 1,
-            HheeEstados::PENDIENTE_FINAL => 2,
-            default => null,
+        $nivelesPendientes = match ($estadoAnterior) {
+            HheeEstados::PENDIENTE_NIVEL1 => [1],
+            // El nivel final que estaba esperando la firma.
+            HheeEstados::PENDIENTE_FINAL => HheeFlujo::finalesSinFirmar($solicitud),
+            default => [],
         };
 
-        if ($nivelPendiente === null) {
+        if (empty($nivelesPendientes)) {
             // Se anuló desde borrador o aprobada: no había ninguna firma
             // pendiente esperando por esta solicitud, nadie que avisar.
             return;
         }
 
-        $aprobadores = HheeAprobadores::aprobadoresDeNivel($nivelPendiente, $solicitud->departamento_id);
+        $aprobadores = collect($nivelesPendientes)
+            ->flatMap(fn ($nivel) => HheeAprobadores::aprobadoresDeNivel($nivel, $solicitud->departamento_id));
 
         self::campana(
             $aprobadores,
@@ -252,9 +292,20 @@ class HheeNotificador
     // Helpers internos
     // =========================================================================
 
+    /** "Pendiente de tu firma" (campana + mail) a los aprobadores de los niveles pendientes. */
+    private static function avisarPendientes(SolicitudHhee $solicitud, User $actor, bool $esContingencia, string $estadoAnterior): void
+    {
+        foreach (HheeFlujo::nivelesPendientes($solicitud) as $nivel) {
+            $aprobadores = HheeAprobadores::aprobadoresDeNivel($nivel, $solicitud->departamento_id);
+
+            self::campana($aprobadores, $actor, $solicitud, self::mensajePendiente($solicitud, $nivel), $estadoAnterior, $esContingencia);
+            self::mail($aprobadores, $actor, fn () => new HheePendienteFirmaMail($solicitud, $actor, $nivel));
+        }
+    }
+
     private static function mensajePendiente(SolicitudHhee $solicitud, int $nivel): string
     {
-        $etiquetaNivel = $nivel === 1 ? 'nivel 1' : 'aprobación final';
+        $etiquetaNivel = $nivel === 1 ? 'firma de área' : 'aprobación final - ' . HheeAprobadores::etiquetaNivel($nivel);
 
         return "La solicitud HHEE #{$solicitud->id} está pendiente de tu firma ({$etiquetaNivel}).";
     }

@@ -38,6 +38,8 @@ use Tests\TestCase;
  */
 class HheeAprobadoresTest extends TestCase
 {
+    use \Tests\Concerns\UsaCircuitoHheeDosNiveles;
+
     private function rol(string $rol, ?int $departamentoId = null): object
     {
         return (object) ['rol' => $rol, 'departamento_id' => $departamentoId];

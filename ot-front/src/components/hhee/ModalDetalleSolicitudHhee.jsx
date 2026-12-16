@@ -12,7 +12,7 @@ import {
     anularSolicitudHhee,
     accionPlanificacionHhee,
 } from '../../Utils/hheeApi';
-import { getEstadoHheeInfo, formatearHoras, cruzaMedianocheHhee, horaCorta, iniciales, getSectoresHhee, getMotivosHhee, sectorOFallback, fechaCortaConDia } from '../../Utils/hhee';
+import { getEstadoHheeInfo, formatearHoras, cruzaMedianocheHhee, horaCorta, iniciales, getSectoresHhee, getMotivosHhee, getMotivosConObservacionHhee, getNivelesFinalesHhee, sectorOFallback, fechaCortaConDia } from '../../Utils/hhee';
 import ModalCrearSolicitudHhee from './ModalCrearSolicitudHhee';
 import ModalRechazarSolicitudHhee from './ModalRechazarSolicitudHhee';
 import ModalHorasRealesHhee from './ModalHorasRealesHhee';
@@ -41,6 +41,7 @@ const ModalDetalleSolicitudHhee = ({ open, solicitudId, catalogos, onClose, onCh
     const [error, setError] = useState(null);
 
     const [editando, setEditando] = useState(false);
+    const [repitiendo, setRepitiendo] = useState(false);
     const [rechazando, setRechazando] = useState(false);
     const [cargandoReales, setCargandoReales] = useState(false);
     const [aprobarOpen, setAprobarOpen] = useState(false);
@@ -169,8 +170,28 @@ const ModalDetalleSolicitudHhee = ({ open, solicitudId, catalogos, onClose, onCh
     const flags = solicitud?.flags || {};
     const planificacion = solicitud?.planificacion || null;
     const estadoInfo = solicitud ? getEstadoHheeInfo(catalogos?.estados, solicitud.estado) : null;
-    const aprobacionNivel1 = (solicitud?.aprobaciones || []).find((a) => a.nivel === 1);
-    const aprobacionNivel2 = (solicitud?.aprobaciones || []).find((a) => a.nivel === 2);
+    const aprobaciones = solicitud?.aprobaciones || [];
+    const aprobacionNivel1 = aprobaciones.find((a) => a.nivel === 1);
+    // Aprobación final: los niveles que se firman EN ORDEN después del área
+    // (ej. Juan Salinas y después Martín La Forgia). Solo los que le tocan al
+    // departamento de la solicitud (flags.niveles_circuito: Calidad, RRHH y
+    // Finanzas no pasan por Juan). Mientras está pendiente_final se muestran
+    // todos; en solicitudes ya cerradas solo los que tienen fila.
+    const finalesEnParalelo = !!catalogos?.finales_en_paralelo;
+    const nivelesCircuito = Array.isArray(flags.niveles_circuito) ? flags.niveles_circuito : null;
+    const nivelesFinales = getNivelesFinalesHhee(catalogos)
+        .filter((n) => !nivelesCircuito || nivelesCircuito.includes(n.nivel));
+    const firmasFinales = nivelesFinales
+        .map((n) => ({ ...n, aprobacion: aprobaciones.find((a) => a.nivel === n.nivel) }))
+        .filter((f) => f.aprobacion || solicitud?.estado === 'pendiente_final');
+    const etapaFinalEstado = (() => {
+        if (firmasFinales.some((f) => f.aprobacion?.estado === 'rechazada')) return 'rejected';
+        if (firmasFinales.length > 0 && firmasFinales.every((f) => f.aprobacion?.estado === 'aprobada')) return 'done';
+        return solicitud?.estado === 'pendiente_final' ? 'active' : 'pending';
+    })();
+    const etiquetaFirma = flags.firma_por_contingencia
+        ? `Aprobar por contingencia${flags.nivel_a_firmar_label ? ` (${flags.nivel_a_firmar_label})` : ''}`
+        : 'Aprobar';
     const mostrarReales = solicitud && (solicitud.estado === 'aprobada' || solicitud.estado === 'cerrada');
 
     const columnasDetalle = [
@@ -269,11 +290,24 @@ const ModalDetalleSolicitudHhee = ({ open, solicitudId, catalogos, onClose, onCh
             cuerpo: renderFirma(aprobacionNivel1),
         },
         {
-            key: 'nivel2',
-            titulo: 'Aprobación final',
-            estado: estadoDelPaso(aprobacionNivel2, solicitud.estado === 'pendiente_final'),
-            avatarNombre: aprobacionNivel2 && aprobacionNivel2.estado !== 'pendiente' ? aprobacionNivel2.aprobador?.name : null,
-            cuerpo: renderFirma(aprobacionNivel2),
+            key: 'final',
+            titulo: firmasFinales.length > 1
+                ? `Aprobación final (${finalesEnParalelo ? 'firman en paralelo' : 'en este orden'})`
+                : 'Aprobación final',
+            estado: etapaFinalEstado,
+            avatarNombre: firmasFinales.length === 1 && firmasFinales[0].aprobacion?.estado !== 'pendiente'
+                ? firmasFinales[0].aprobacion?.aprobador?.name
+                : null,
+            cuerpo: firmasFinales.length === 0 ? renderFirma(null) : (
+                <ul className="hhee-firmas-paralelas">
+                    {firmasFinales.map((f) => (
+                        <li key={f.nivel}>
+                            <span className="hhee-firmas-paralelas-nivel">{f.label}</span>
+                            {renderFirma(f.aprobacion)}
+                        </li>
+                    ))}
+                </ul>
+            ),
         },
         {
             key: 'cierre',
@@ -474,8 +508,18 @@ const ModalDetalleSolicitudHhee = ({ open, solicitudId, catalogos, onClose, onCh
                             {flags.puede_enviar && (
                                 <button type="button" className="primary-action" onClick={handleEnviar} disabled={enviandoAccion}>Enviar a aprobación</button>
                             )}
+                            {catalogos?.puede_cargar && solicitud.estado !== 'borrador' && (
+                                <button
+                                    type="button"
+                                    className="secondary-action"
+                                    onClick={() => setRepitiendo(true)}
+                                    title="Nueva solicitud con el mismo personal, motivos y horarios (elegís la fecha)"
+                                >
+                                    Repetir solicitud
+                                </button>
+                            )}
                             {flags.puede_aprobar && (
-                                <button type="button" className="primary-action" onClick={() => setAprobarOpen(true)}>Aprobar</button>
+                                <button type="button" className="primary-action" onClick={() => setAprobarOpen(true)}>{etiquetaFirma}</button>
                             )}
                             {flags.puede_rechazar && (
                                 <button type="button" className="danger-action" onClick={() => setRechazando(true)}>Rechazar</button>
@@ -500,6 +544,13 @@ const ModalDetalleSolicitudHhee = ({ open, solicitudId, catalogos, onClose, onCh
                 cancelText="Cancelar"
                 confirmLoading={enviandoAccion}
             >
+                {flags.nivel_a_firmar_label && (
+                    <p>
+                        Firmás como <strong>{flags.nivel_a_firmar_label}</strong>
+                        {flags.firma_por_contingencia && ' (por contingencia, en lugar del aprobador habitual)'}.
+                        {finalesEnParalelo && (flags.niveles_pendientes || []).length > 1 && ' La otra firma final puede hacerse antes o después: no hace falta esperarla.'}
+                    </p>
+                )}
                 <div className="form-field">
                     <label className="form-label" htmlFor="hhee-comentario-aprobar">Comentario (opcional)</label>
                     <TextArea
@@ -554,12 +605,33 @@ const ModalDetalleSolicitudHhee = ({ open, solicitudId, catalogos, onClose, onCh
                     solicitud={solicitud}
                     sectores={getSectoresHhee(catalogos)}
                     motivos={getMotivosHhee(catalogos)}
+                    motivosConObservacion={getMotivosConObservacionHhee(catalogos)}
                     usuarios={catalogos?.usuarios || []}
                     maxHorasPorEmpleado={catalogos?.max_horas_por_empleado}
                     onClose={() => setEditando(false)}
                     onSuccess={() => {
                         setEditando(false);
                         refrescarTodo();
+                    }}
+                />
+            )}
+
+            {solicitud && (
+                <ModalCrearSolicitudHhee
+                    open={repitiendo}
+                    solicitud={null}
+                    plantilla={solicitud}
+                    sectores={getSectoresHhee(catalogos)}
+                    motivos={getMotivosHhee(catalogos)}
+                    motivosConObservacion={getMotivosConObservacionHhee(catalogos)}
+                    usuarios={catalogos?.usuarios || []}
+                    maxHorasPorEmpleado={catalogos?.max_horas_por_empleado}
+                    maxDiasPlanificacion={catalogos?.max_dias_planificacion}
+                    onClose={() => setRepitiendo(false)}
+                    onSuccess={() => {
+                        setRepitiendo(false);
+                        notificarCambio();
+                        onChanged?.();
                     }}
                 />
             )}

@@ -50,6 +50,7 @@ class HheeFlujo
     {
         self::validarPuedeCargar($usuario);
         self::validarDetalles($datos['detalles']);
+        self::validarObservacionesPorMotivo($datos);
 
         return DB::transaction(function () use ($datos, $usuario) {
             $solicitud = SolicitudHhee::create([
@@ -94,6 +95,7 @@ class HheeFlujo
 
         self::validarPuedeCargar($usuario);
         self::validarDetalles($datos['detalles']);
+        self::validarObservacionesPorMotivo($datos);
 
         return DB::transaction(function () use ($solicitud, $datos, $usuario) {
             $solicitud->update([
@@ -145,8 +147,9 @@ class HheeFlujo
     {
         self::validarPuedeCargar($usuario);
         self::validarDetalles($datos['detalles']);
+        self::validarObservacionesPorMotivo($datos);
 
-        $fechas = self::fechasPlanificadas($datos['fecha_desde'], $datos['fecha_hasta'], $datos['dias_semana']);
+        $fechas =self::fechasPlanificadas($datos['fecha_desde'], $datos['fecha_hasta'], $datos['dias_semana']);
         $planificacionId = (string) Str::uuid();
 
         return DB::transaction(fn () => HheeNotificador::agrupar(
@@ -293,12 +296,50 @@ class HheeFlujo
     /** Si $usuario puede firmar (aprobar/rechazar) el nivel pendiente. */
     public static function puedeFirmar(SolicitudHhee $solicitud, User $usuario): bool
     {
-        $nivel = self::nivelPendiente($solicitud);
         $esSolicitante = (int) $solicitud->solicitante_id === (int) $usuario->id;
 
-        return $nivel !== null
-            && (config('hhee.permitir_autoaprobacion', false) || !$esSolicitante)
-            && in_array($nivel, HheeAprobadores::nivelesQuePuedeFirmar($usuario, $solicitud), true);
+        return (config('hhee.permitir_autoaprobacion', false) || !$esSolicitante)
+            && self::nivelAFirmar($solicitud, $usuario) !== null;
+    }
+
+    /**
+     * Nivel que firmaría $usuario si aprueba/rechaza ahora: el primer nivel
+     * PENDIENTE para el que tiene rol legítimo; si no tiene ninguno pero sí
+     * contingencia, el primer nivel pendiente. Null si no puede firmar nada.
+     * Los niveles finales van en orden: el de RRHH no se puede firmar hasta
+     * que firmó gerencia general (salvo config('hhee.finales_en_paralelo')).
+     */
+    public static function nivelAFirmar(SolicitudHhee $solicitud, User $usuario): ?int
+    {
+        $pendientes = self::nivelesPendientes($solicitud);
+
+        if (empty($pendientes)) {
+            return null;
+        }
+
+        $puede = HheeAprobadores::nivelesQuePuedeFirmar($usuario, $solicitud);
+
+        foreach ($pendientes as $nivel) {
+            if (in_array($nivel, $puede, true) && HheeAprobadores::rolLegitimoParaNivel($usuario, $nivel, $solicitud) !== null) {
+                return $nivel;
+            }
+        }
+
+        // Contingencia: cubre cualquier nivel pendiente, salvo que esta misma
+        // persona ya haya firmado otro nivel de la solicitud (ej. Martín La
+        // Forgia firma su nivel y no puede, con un segundo click, firmar
+        // también el de Juan Salinas: las dos firmas finales deben ser de
+        // personas distintas).
+        if (HheeAprobadores::tieneRolContingenciaActivo($usuario)) {
+            $yaFirmo = AprobacionHhee::where('solicitud_id', $solicitud->id)
+                ->where('aprobador_id', $usuario->id)
+                ->where('estado', 'aprobada')
+                ->exists();
+
+            return $yaFirmo ? null : $pendientes[0];
+        }
+
+        return null;
     }
 
     /**
@@ -362,6 +403,13 @@ class HheeFlujo
      */
     public const COMENTARIO_FIRMA_IMPLICITA = 'Firma implícita: el solicitante es jefe/gerente del área';
 
+    /**
+     * Comentario de las firmas automáticas de un nivel final (ver
+     * firmasAutomaticas()): quien firmó el área o quien cargó la solicitud
+     * también es el aprobador de ese nivel final, así no firma dos veces.
+     */
+    public const COMENTARIO_FIRMA_AUTOMATICA = 'Firma automática: ya firmó la solicitud como área o como solicitante';
+
     public static function enviar(SolicitudHhee $solicitud, User $usuario): SolicitudHhee
     {
         if ((int) $solicitud->solicitante_id !== (int) $usuario->id) {
@@ -388,10 +436,13 @@ class HheeFlujo
             $actual->fecha_envio = now();
             $actual->save();
 
-            foreach (array_keys(config('hhee.niveles', [])) as $nivel) {
+            // Solo los niveles por los que pasa este departamento (ej. Calidad
+            // no tiene fila para gerencia general).
+            foreach (HheeAprobadores::nivelesDeCircuito((int) $actual->departamento_id) as $nivel) {
                 AprobacionHhee::updateOrCreate(
                     ['solicitud_id' => $actual->id, 'nivel' => $nivel],
-                    ['estado' => 'pendiente']
+                    ['estado' => 'pendiente', 'aprobador_id' => null, 'rol_aprobador' => null,
+                        'es_contingencia' => false, 'comentario' => null, 'firmado_at' => null]
                 );
             }
 
@@ -399,24 +450,14 @@ class HheeFlujo
 
             // Firma implícita de nivel 1: si el propio solicitante YA es
             // aprobador LEGÍTIMO de nivel 1 (jefe/gerente_area) para el
-            // departamento de la solicitud -por match de depto o por alcance
-            // global de su rol nivel 1-, no tiene sentido hacerle firmar desde
-            // la bandeja de aprobaciones lo que él mismo acaba de cargar: se
-            // autofirma en la MISMA transacción y la solicitud pasa directo a
-            // pendiente_final. Caso real: un gerente de IT carga la solicitud
-            // -> solo falta la firma final de gerencia general.
-            //
-            // Deliberadamente usa rolLegitimoParaNivel() (NUNCA
-            // esContingencia()/rolConQueFirma() con fallback a contingencia):
-            // la contingencia jamás dispara esta firma implícita, solo un rol
-            // legítimo de nivel 1. Y esto NO es "autoaprobación del circuito":
-            // el nivel final sigue exigiendo la firma de otra persona (ver
-            // validarAutorizacionDeFirma(), sin cambios para nivel 2).
+            // departamento de la solicitud, se autofirma en la MISMA
+            // transacción y la solicitud pasa directo a la aprobación final.
+            // Nunca por contingencia. El último nivel final sigue exigiendo la
+            // firma de otra persona (ver firmasAutomaticas()).
             $rolLegitimoNivel1 = HheeAprobadores::rolLegitimoParaNivel($usuario, 1, $actual);
 
             if ($rolLegitimoNivel1 !== null) {
-                $aprobacionNivel1 = $actual->aprobacionNivel(1)->firstOrFail();
-                $aprobacionNivel1->update([
+                $actual->aprobacionNivel(1)->firstOrFail()->update([
                     'estado' => 'aprobada',
                     'aprobador_id' => $usuario->id,
                     'rol_aprobador' => $rolLegitimoNivel1,
@@ -440,8 +481,8 @@ class HheeFlujo
                     self::COMENTARIO_FIRMA_IMPLICITA
                 );
 
-                // Notifica a los aprobadores de nivel FINAL (no a los de
-                // nivel 1: no hay nada pendiente de nivel 1, ya se autofirmó).
+                self::firmasAutomaticas($actual, $usuario);
+
                 HheeNotificador::notificarAprobadaNivel1($actual, $usuario, false, $estadoAntesDeFirmaImplicita);
 
                 return $actual->fresh(['detalles', 'aprobaciones']);
@@ -453,62 +494,67 @@ class HheeFlujo
         });
     }
 
+    /**
+     * Firma el nivel que le corresponde a $usuario (ver nivelAFirmar()).
+     * - Nivel 1 (área): la solicitud pasa a pendiente_final y se habilita el
+     *   primer nivel final del departamento.
+     * - Nivel final: si todavía falta otro nivel final queda en
+     *   pendiente_final ("aprobación parcial") y se habilita el siguiente;
+     *   cuando firma el último, queda aprobada.
+     */
     public static function aprobar(SolicitudHhee $solicitud, User $usuario, ?string $comentario): SolicitudHhee
     {
         return DB::transaction(function () use ($solicitud, $usuario, $comentario) {
             $actual = self::conLock($solicitud);
 
-            $nivel = self::nivelPendiente($actual);
-
-            if ($nivel === null) {
+            if (empty(self::nivelesPendientes($actual))) {
                 throw ValidationException::withMessages([
                     'estado' => 'La solicitud no tiene (o ya no tiene) una aprobación pendiente.',
                 ]);
             }
 
-            self::validarAutorizacionDeFirma($actual, $usuario, $nivel, 'aprobar');
+            $nivel = self::validarAutorizacionDeFirma($actual, $usuario, 'aprobar');
 
             $esContingencia = HheeAprobadores::esContingencia($usuario, $nivel, $actual);
             $rol = HheeAprobadores::rolConQueFirma($usuario, $nivel, $actual);
-            $esFinal = $nivel === 2;
 
-            $aprobacion = $actual->aprobacionNivel($nivel)->firstOrFail();
-            $aprobacion->update([
-                'estado' => 'aprobada',
-                'aprobador_id' => $usuario->id,
-                'rol_aprobador' => $rol,
-                'es_contingencia' => $esContingencia,
-                'comentario' => $comentario,
-                'firmado_at' => now(),
-            ]);
+            self::firmarNivel($actual, $nivel, $usuario, $rol, $esContingencia, $comentario);
 
             $estadoAnterior = $actual->estado;
 
-            if ($esFinal) {
-                $actual->estado = HheeEstados::APROBADA;
-                $actual->fecha_aprobacion_final = now();
-            } else {
+            if (!HheeAprobadores::esNivelFinal($nivel)) {
                 $actual->estado = HheeEstados::PENDIENTE_FINAL;
                 $actual->fecha_aprobacion_nivel1 = now();
-            }
+                $actual->save();
 
-            $actual->save();
+                self::registrarHistorial($actual, $usuario, 'aprobada_nivel1', $estadoAnterior, $actual->estado, $esContingencia, $comentario);
 
-            self::registrarHistorial(
-                $actual,
-                $usuario,
-                $esFinal ? 'aprobada_final' : 'aprobada_nivel1',
-                $estadoAnterior,
-                $actual->estado,
-                $esContingencia,
-                $comentario
-            );
+                if (!$esContingencia) {
+                    self::firmasAutomaticas($actual, $usuario);
+                }
 
-            if ($esFinal) {
-                HheeNotificador::notificarAprobadaFinal($actual, $usuario, $esContingencia, $estadoAnterior);
-            } else {
                 HheeNotificador::notificarAprobadaNivel1($actual, $usuario, $esContingencia, $estadoAnterior);
+
+                return $actual->fresh(['detalles', 'aprobaciones']);
             }
+
+            if (!empty(self::nivelesPendientes($actual))) {
+                // Firmó uno de los finales; falta otro. Sigue en
+                // pendiente_final (no es una transición de estado).
+                self::registrarHistorial($actual, $usuario, 'aprobada_parcial', $estadoAnterior, $actual->estado, $esContingencia, $comentario);
+
+                if (!$esContingencia) {
+                    self::firmasAutomaticas($actual, $usuario);
+                }
+
+                if ($actual->estado === HheeEstados::PENDIENTE_FINAL) {
+                    HheeNotificador::notificarAprobacionParcial($actual, $usuario, $esContingencia, $nivel, $estadoAnterior);
+                }
+
+                return $actual->fresh(['detalles', 'aprobaciones']);
+            }
+
+            self::cerrarAprobacionFinal($actual, $usuario, $esContingencia, $comentario, $estadoAnterior);
 
             return $actual->fresh(['detalles', 'aprobaciones']);
         });
@@ -519,31 +565,28 @@ class HheeFlujo
         return DB::transaction(function () use ($solicitud, $usuario, $motivo) {
             $actual = self::conLock($solicitud);
 
-            $nivel = self::nivelPendiente($actual);
-
-            if ($nivel === null) {
+            if (empty(self::nivelesPendientes($actual))) {
                 throw ValidationException::withMessages([
                     'estado' => 'La solicitud no tiene (o ya no tiene) una aprobación pendiente para rechazar.',
                 ]);
             }
 
-            self::validarAutorizacionDeFirma($actual, $usuario, $nivel, 'rechazar');
+            $nivel = self::validarAutorizacionDeFirma($actual, $usuario, 'rechazar');
 
             $esContingencia = HheeAprobadores::esContingencia($usuario, $nivel, $actual);
             $rol = HheeAprobadores::rolConQueFirma($usuario, $nivel, $actual);
 
-            $aprobacion = $actual->aprobacionNivel($nivel)->first();
-
-            if ($aprobacion) {
-                $aprobacion->update([
+            AprobacionHhee::updateOrCreate(
+                ['solicitud_id' => $actual->id, 'nivel' => $nivel],
+                [
                     'estado' => 'rechazada',
                     'aprobador_id' => $usuario->id,
                     'rol_aprobador' => $rol,
                     'es_contingencia' => $esContingencia,
                     'comentario' => $motivo,
                     'firmado_at' => now(),
-                ]);
-            }
+                ]
+            );
 
             $estadoAnterior = $actual->estado;
             $actual->estado = HheeEstados::RECHAZADA;
@@ -558,6 +601,86 @@ class HheeFlujo
 
             return $actual->fresh(['detalles', 'aprobaciones']);
         });
+    }
+
+    /**
+     * Marca aprobada la fila de hhee_aprobaciones de ese nivel (la crea si
+     * falta: solicitudes enviadas con el circuito viejo de 2 niveles no
+     * tienen fila para el nivel 3).
+     */
+    private static function firmarNivel(SolicitudHhee $solicitud, int $nivel, User $usuario, ?string $rol, bool $esContingencia, ?string $comentario): void
+    {
+        AprobacionHhee::updateOrCreate(
+            ['solicitud_id' => $solicitud->id, 'nivel' => $nivel],
+            [
+                'estado' => 'aprobada',
+                'aprobador_id' => $usuario->id,
+                'rol_aprobador' => $rol,
+                'es_contingencia' => $esContingencia,
+                'comentario' => $comentario,
+                'firmado_at' => now(),
+            ]
+        );
+    }
+
+    /**
+     * Después de una firma: firma automáticamente los niveles finales que
+     * siguen si quien acaba de firmar ($firmante) o el solicitante es su
+     * aprobador LEGÍTIMO, así nadie firma dos veces la misma solicitud. Sigue
+     * mientras pueda (los finales van en orden).
+     *
+     * El nivel superior (gerencia de RRHH) solo lo cubre $firmante, y solo si
+     * no es el solicitante (salvo config('hhee.permitir_autoaprobacion')).
+     * Caso real: en RRHH Martín La Forgia es el gerente del área y además el
+     * de RRHH; firma una vez y la solicitud queda aprobada.
+     *
+     * Nunca por contingencia. Si no queda nada pendiente, la solicitud queda
+     * aprobada.
+     */
+    private static function firmasAutomaticas(SolicitudHhee $actual, User $firmante): void
+    {
+        $superior = HheeAprobadores::nivelSuperior();
+        $firmanteEsSolicitante = (int) $firmante->id === (int) $actual->solicitante_id;
+        $puedeCubrirSuperior = !$firmanteEsSolicitante || config('hhee.permitir_autoaprobacion', false);
+
+        do {
+            $firmoAlguno = false;
+
+            foreach (self::nivelesPendientes($actual) as $nivel) {
+                $candidatos = $nivel === $superior
+                    ? collect($puedeCubrirSuperior ? [$firmante] : [])
+                    : collect([$firmante, $actual->solicitante])->filter()->unique('id');
+
+                foreach ($candidatos as $candidato) {
+                    $rol = HheeAprobadores::rolLegitimoParaNivel($candidato, $nivel, $actual);
+
+                    if ($rol === null) {
+                        continue;
+                    }
+
+                    self::firmarNivel($actual, $nivel, $candidato, $rol, false, self::COMENTARIO_FIRMA_AUTOMATICA);
+                    self::registrarHistorial($actual, $candidato, 'aprobada_parcial', $actual->estado, $actual->estado, false, self::COMENTARIO_FIRMA_AUTOMATICA);
+                    $firmoAlguno = true;
+
+                    break;
+                }
+            }
+        } while ($firmoAlguno && !empty(self::nivelesPendientes($actual)));
+
+        if (empty(self::nivelesPendientes($actual))) {
+            self::cerrarAprobacionFinal($actual, $firmante, false, self::COMENTARIO_FIRMA_AUTOMATICA, $actual->estado);
+        }
+    }
+
+    private static function cerrarAprobacionFinal(SolicitudHhee $actual, User $usuario, bool $esContingencia, ?string $comentario, string $estadoAnterior): void
+    {
+        $actual->estado = HheeEstados::APROBADA;
+        $actual->fecha_aprobacion_final = now();
+        $actual->save();
+
+        self::registrarHistorial($actual, $usuario, 'aprobada_final', $estadoAnterior, $actual->estado, $esContingencia, $comentario);
+
+        HheeNotificador::notificarAprobadaFinal($actual, $usuario, $esContingencia, $estadoAnterior);
     }
 
     public static function anular(SolicitudHhee $solicitud, User $usuario): SolicitudHhee
@@ -764,22 +887,63 @@ class HheeFlujo
     }
 
     /**
-     * Nivel (1 o 2) que está pendiente de firma según el estado actual de la
-     * solicitud. Null si no hay ninguna aprobación pendiente (borrador,
-     * aprobada, cerrada, rechazada o anulada).
+     * Niveles pendientes de firma según el estado de la solicitud:
+     * - pendiente_nivel1 -> [1].
+     * - pendiente_final -> el próximo nivel final que le corresponde al
+     *   departamento y todavía no está aprobado (los finales van en orden).
+     *   Con config('hhee.finales_en_paralelo') son todos los que faltan.
+     * - cualquier otro estado -> [] (nada pendiente).
      *
-     * NOTA: hardcodea el mapeo estado -> nivel (2 niveles fijos) porque así
-     * está modelado el dominio (ver hhee_solicitudes.estado y
-     * hhee_aprobaciones.nivel); config('hhee.niveles') gobierna los ROLES de
-     * cada nivel, no la cantidad de niveles del flujo.
+     * @return int[]
+     */
+    public static function nivelesPendientes(SolicitudHhee $solicitud): array
+    {
+        if ($solicitud->estado === HheeEstados::PENDIENTE_NIVEL1) {
+            return [1];
+        }
+
+        if ($solicitud->estado !== HheeEstados::PENDIENTE_FINAL) {
+            return [];
+        }
+
+        return self::finalesSinFirmar($solicitud);
+    }
+
+    /**
+     * Niveles finales que todavía faltan firmar, sin mirar el estado de la
+     * solicitud (para avisar a quién esperaba la firma de una solicitud que
+     * se acaba de anular). En orden: solo el próximo, salvo con finales en
+     * paralelo.
+     *
+     * @return int[]
+     */
+    public static function finalesSinFirmar(SolicitudHhee $solicitud): array
+    {
+        $aprobados = AprobacionHhee::where('solicitud_id', $solicitud->id)
+            ->where('estado', 'aprobada')
+            ->pluck('nivel')
+            ->map(fn ($nivel) => (int) $nivel)
+            ->all();
+
+        $faltan = array_values(array_diff(
+            HheeAprobadores::nivelesFinalesDe((int) $solicitud->departamento_id),
+            $aprobados
+        ));
+
+        if (HheeAprobadores::finalesEnParalelo()) {
+            return $faltan;
+        }
+
+        return array_slice($faltan, 0, 1);
+    }
+
+    /**
+     * Primer nivel pendiente (compatibilidad: flags.nivel_pendiente). Con la
+     * etapa final en paralelo puede haber más de uno: ver nivelesPendientes().
      */
     public static function nivelPendiente(SolicitudHhee $solicitud): ?int
     {
-        return match ($solicitud->estado) {
-            HheeEstados::PENDIENTE_NIVEL1 => 1,
-            HheeEstados::PENDIENTE_FINAL => 2,
-            default => null,
-        };
+        return self::nivelesPendientes($solicitud)[0] ?? null;
     }
 
     public static function recalcularTotales(SolicitudHhee $solicitud): void
@@ -867,7 +1031,7 @@ class HheeFlujo
      * es el propio solicitante, config('hhee.permitir_autoaprobacion') debe
      * estar en true.
      */
-    private static function validarAutorizacionDeFirma(SolicitudHhee $solicitud, User $usuario, int $nivel, string $accion): void
+    private static function validarAutorizacionDeFirma(SolicitudHhee $solicitud, User $usuario, string $accion): int
     {
         $esSolicitante = (int) $solicitud->solicitante_id === (int) $usuario->id;
 
@@ -875,10 +1039,31 @@ class HheeFlujo
             throw new HheeAutorizacionException("No puede {$accion} su propia solicitud.");
         }
 
-        $nivelesPermitidos = HheeAprobadores::nivelesQuePuedeFirmar($usuario, $solicitud);
+        $nivel = self::nivelAFirmar($solicitud, $usuario);
 
-        if (!in_array($nivel, $nivelesPermitidos, true)) {
+        if ($nivel === null) {
             throw new HheeAutorizacionException("No tiene permisos para {$accion} este nivel de la solicitud.");
+        }
+
+        return $nivel;
+    }
+
+    /**
+     * Si algún empleado tiene un motivo de config('hhee.motivos_requieren_observacion')
+     * (hoy "Otros"), las observaciones de la solicitud son obligatorias para
+     * explicar el motivo.
+     */
+    private static function validarObservacionesPorMotivo(array $datos): void
+    {
+        $motivosConObservacion = (array) config('hhee.motivos_requieren_observacion', []);
+
+        $requiere = collect($datos['detalles'] ?? [])
+            ->contains(fn ($detalle) => in_array($detalle['motivo'] ?? null, $motivosConObservacion, true));
+
+        if ($requiere && trim((string) ($datos['observaciones'] ?? '')) === '') {
+            throw ValidationException::withMessages([
+                'observaciones' => 'Con el motivo "Otros" las observaciones son obligatorias: explicá el motivo de las horas extras.',
+            ]);
         }
     }
 

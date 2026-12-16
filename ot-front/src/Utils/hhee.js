@@ -112,11 +112,35 @@ export function getSectoresHhee(catalogos) {
 }
 
 // Espejo de config('hhee.motivos') del backend (fallback si el catálogo no llegó).
-export const MOTIVOS_HHEE_FALLBACK = ['Nuevo proyecto', 'Mantenimiento', 'Reparaciones', 'Stock / volumen'];
+export const MOTIVOS_HHEE_FALLBACK = ['Nuevo proyecto', 'Mantenimiento', 'Reparaciones', 'Stock / volumen', 'Otros'];
 
 /** Opciones del desplegable de motivo: catalogos.motivos si ya está, si no el fallback. */
 export function getMotivosHhee(catalogos) {
     return catalogos?.motivos?.length ? catalogos.motivos : MOTIVOS_HHEE_FALLBACK;
+}
+
+// Espejo de config('hhee.motivos_requieren_observacion'): con estos motivos
+// las observaciones de la solicitud son obligatorias.
+export const MOTIVOS_CON_OBSERVACION_FALLBACK = ['Otros'];
+
+export function getMotivosConObservacionHhee(catalogos) {
+    return Array.isArray(catalogos?.motivos_requieren_observacion)
+        ? catalogos.motivos_requieren_observacion
+        : MOTIVOS_CON_OBSERVACION_FALLBACK;
+}
+
+/**
+ * Niveles de la aprobación final, en el orden en que se firman: [{nivel, label}].
+ * Sale de catalogos.niveles; si no vino, el circuito viejo de una firma final.
+ */
+export function getNivelesFinalesHhee(catalogos) {
+    const finales = (catalogos?.niveles || []).filter((n) => n.final);
+    return finales.length ? finales : [{ nivel: 2, label: 'Aprobación final', final: true }];
+}
+
+/** Hora (moment) + N horas, para los atajos "+1 h / +2 h" del horario. */
+export function sumarHorasHhee(hora, horas) {
+    return hora ? hora.clone().add(horas, 'hours') : null;
 }
 
 // Días de la semana para la planificación por rango (ISO: 1 = lunes ... 7 = domingo,
