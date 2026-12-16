@@ -1,4 +1,5 @@
-// Carga masiva de HHEE desde la nómina de RRHH: se elige un sector, se tildan
+// Carga masiva de HHEE desde la nómina (members del Tablero Asistencias +
+// personal de oficina del sistema): se elige un sector, se tildan
 // los empleados (o "todos") y se les aplica el mismo motivo y horario. Las
 // filas resultantes se suman a la tabla de ModalCrearSolicitudHhee, donde
 // todavía se pueden ajustar una por una antes de guardar.
@@ -17,6 +18,7 @@ const ModalNominaHhee = ({
     empleados = [],
     cargando = false,
     disponible = true,
+    avisos = [],
     sectorSugerido = null,
     motivos = [],
     legajosCargados = [],
@@ -38,7 +40,7 @@ const ModalNominaHhee = ({
     const [transporte, setTransporte] = useState(false);
     const [localidad, setLocalidad] = useState('');
 
-    // Departamentos de RRHH con cantidad de empleados, para el desplegable.
+    // Sectores de la nómina con cantidad de empleados, para el desplegable.
     const departamentos = useMemo(() => {
         const conteo = new Map();
         empleados.forEach((e) => conteo.set(e.departamento, (conteo.get(e.departamento) || 0) + 1));
@@ -47,7 +49,7 @@ const ModalNominaHhee = ({
             .map(([nombre, cantidad]) => ({ nombre, cantidad }));
     }, [empleados]);
 
-    // Al abrir: arranca en el departamento de RRHH que coincide con el sector
+    // Al abrir: arranca en el sector de la nómina que coincide con el sector
     // elegido en la solicitud (sin importar mayúsculas/acentos), si existe.
     useEffect(() => {
         if (!open) return;
@@ -102,7 +104,7 @@ const ModalNominaHhee = ({
             id: null,
             legajo: e.legajo || null,
             nombre: e.nombre,
-            user_id: null,
+            user_id: e.user_id || null,
             motivo,
             necesita_transporte: transporte,
             localidad: transporte ? localidad.trim() : '',
@@ -115,8 +117,10 @@ const ModalNominaHhee = ({
         onClose();
     };
 
+    const hayLegajos = empleados.some((e) => e.legajo);
+
     const columnas = [
-        { title: 'Legajo', dataIndex: 'legajo', key: 'legajo', width: 90, render: (v) => v || '—' },
+        ...(hayLegajos ? [{ title: 'Legajo', dataIndex: 'legajo', key: 'legajo', width: 90, render: (v) => v || '—' }] : []),
         { title: 'Apellido y nombre', dataIndex: 'nombre', key: 'nombre' },
         { title: 'Puesto', dataIndex: 'puesto', key: 'puesto', render: (v) => v || '—' },
         ...(departamento === TODOS ? [{ title: 'Sector', dataIndex: 'departamento', key: 'departamento' }] : []),
@@ -147,14 +151,17 @@ const ModalNominaHhee = ({
                     type="warning"
                     showIcon
                     style={{ marginBottom: 12 }}
-                    message="La nómina de RRHH no está disponible en este momento"
+                    message="La nómina no está disponible en este momento"
                     description="Podés seguir cargando los empleados a mano desde la tabla de la solicitud."
                 />
             )}
+            {!cargando && disponible && avisos.map((aviso) => (
+                <Alert key={aviso} type="warning" showIcon style={{ marginBottom: 12 }} message={aviso} />
+            ))}
 
             <div className="hhee-nomina-filtros">
                 <div className="form-field">
-                    <label className="form-label" htmlFor="hhee-nomina-sector">Sector (nómina RRHH)</label>
+                    <label className="form-label" htmlFor="hhee-nomina-sector">Sector</label>
                     <Select
                         id="hhee-nomina-sector"
                         value={departamento}

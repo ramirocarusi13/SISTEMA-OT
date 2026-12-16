@@ -6,17 +6,17 @@ use App\Models\Departamento;
 use App\Models\HheeRolAprobacion;
 use App\Models\SolicitudHhee;
 use App\Models\User;
-use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Http;
 use Laravel\Passport\Passport;
 use Tests\TestCase;
 
 /**
  * Pedido de RRHH (oct-2026): carga masiva de HHEE por sector con la nómina de
  * APP-RRHH, desplegable de motivos, sector Administración y solo group leader
- * para arriba puede cargar. Ver App\Support\HheeNomina / HheePermisos.
+ * para arriba puede cargar. La nómina hoy sale del Tablero Asistencias +
+ * los usuarios del sistema. Ver App\Support\HheeNomina / HheePermisos.
  */
 class HheeCargaMasivaTest extends TestCase
 {
@@ -57,39 +57,32 @@ class HheeCargaMasivaTest extends TestCase
     }
 
     /**
-     * Conexión 'rrhh' apuntando a un sqlite en memoria con las tablas
-     * employees/departments de APP-RRHH (mismas columnas que se leen).
+     * API del Tablero Asistencias falsa (GET /employees): members activos, uno
+     * inactivo, una cuenta genérica, una de prueba y un departamento "null".
      */
     private function nominaFalsa(): void
     {
         config([
-            'database.connections.rrhh' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+            'hhee.nomina.tablero_api' => 'http://tablero.test/api',
             'hhee.nomina.cache_minutos' => 0,
         ]);
-        DB::purge('rrhh');
 
-        Schema::connection('rrhh')->create('departments', function (Blueprint $t) {
-            $t->id();
-            $t->string('nombre');
-        });
-        Schema::connection('rrhh')->create('employees', function (Blueprint $t) {
-            $t->id();
-            $t->string('legajo')->nullable();
-            $t->string('nombre');
-            $t->string('apellido');
-            $t->string('puesto')->nullable();
-            $t->unsignedBigInteger('department_id')->nullable();
-            $t->string('estado_actual')->default('Activo');
-        });
+        $member = fn (array $datos) => array_merge(
+            ['departamento' => 'PRODUCCION', 'area' => null, 'turno' => 'A', 'tl' => '0', 'gl' => '0', 'activo' => true, 'linea' => null],
+            $datos
+        );
 
-        $corte = DB::connection('rrhh')->table('departments')->insertGetId(['nombre' => 'Corte']);
-        $admin = DB::connection('rrhh')->table('departments')->insertGetId(['nombre' => 'Administración']);
-
-        DB::connection('rrhh')->table('employees')->insert([
-            ['legajo' => '101', 'nombre' => 'Juan', 'apellido' => 'Pérez', 'puesto' => 'Operario', 'department_id' => $corte, 'estado_actual' => 'Activo'],
-            ['legajo' => '102', 'nombre' => 'Ana', 'apellido' => 'Gómez', 'puesto' => 'Operaria', 'department_id' => $corte, 'estado_actual' => 'Activo'],
-            ['legajo' => '201', 'nombre' => 'Luis', 'apellido' => 'Díaz', 'puesto' => 'Administrativo', 'department_id' => $admin, 'estado_actual' => 'Activo'],
-            ['legajo' => '999', 'nombre' => 'Baja', 'apellido' => 'Vieja', 'puesto' => 'Operario', 'department_id' => $corte, 'estado_actual' => 'Inactivo'],
+        Http::fake([
+            'tablero.test/api/employees' => Http::response([
+                $member(['id' => 1, 'email' => 'PEREZ JUAN', 'area' => 'CORTE']),
+                $member(['id' => 2, 'email' => 'GOMEZ  ANA', 'area' => 'COSTURA', 'turno' => 'B', 'tl' => '1', 'linea' => ['linea' => ['codigo' => 'M2']]]),
+                $member(['id' => 3, 'email' => 'Laura Diaz', 'departamento' => 'CALIDAD']),
+                $member(['id' => 4, 'email' => 'BAJA VIEJA', 'area' => 'CORTE', 'activo' => false]),
+                $member(['id' => 5, 'email' => 'logistica@sewtech.com', 'departamento' => null, 'turno' => null]),
+                $member(['id' => 6, 'email' => 'PRUEBAS', 'departamento' => 'CALIDAD']),
+                $member(['id' => 7, 'email' => 'MANSILLA CARLOS', 'departamento' => 'MANTENIMIENTO10', 'area' => 'MANTENIMIENTO', 'gl' => '1']),
+                $member(['id' => 8, 'email' => 'DURAN MATIAS', 'departamento' => 'null', 'turno' => 'C']),
+            ]),
         ]);
     }
 
@@ -223,31 +216,85 @@ class HheeCargaMasivaTest extends TestCase
     }
 
     // =========================================================================
-    // Nómina (APP-RRHH)
+    // Nómina (members del Tablero Asistencias + oficina del sistema)
     // =========================================================================
 
-    public function test_nomina_devuelve_solo_activos_con_sector_de_rrhh(): void
+    /** @return array<string, array> nombre => empleado */
+    private function nominaPorNombre(): array
     {
-        $this->nominaFalsa();
-        Passport::actingAs($this->usuario('group_leader'));
+        $respuesta = $this->getJson('/api/hhee/nomina')->assertStatus(200);
 
-        $respuesta = $this->getJson('/api/hhee/nomina');
-
-        $respuesta->assertStatus(200);
-        $respuesta->assertJsonPath('disponible', true);
-        $respuesta->assertJsonCount(3, 'empleados');
-        $respuesta->assertJsonFragment(['legajo' => '201', 'nombre' => 'Díaz, Luis', 'departamento' => 'Administración']);
-        $respuesta->assertJsonMissing(['legajo' => '999']);
+        return collect($respuesta->json('empleados'))->keyBy('nombre')->all();
     }
 
-    public function test_nomina_sin_conexion_configurada_no_rompe(): void
+    public function test_nomina_trae_los_members_activos_del_tablero(): void
     {
-        config(['database.connections.rrhh.host' => null, 'database.connections.rrhh.driver' => 'sqlsrv']);
+        $this->nominaFalsa();
+        Passport::actingAs($this->usuario('group_leader', ['name' => 'Gl Oficina']));
+
+        $nomina = $this->nominaPorNombre();
+
+        // Producción se agrupa por área; el resto por departamento.
+        $this->assertSame(['legajo' => null, 'user_id' => null, 'nombre' => 'Perez Juan', 'puesto' => 'Turno A', 'departamento' => 'Corte', 'origen' => 'tablero'], $nomina['Perez Juan']);
+        $this->assertSame('Costura', $nomina['Gomez Ana']['departamento']);
+        $this->assertSame('M2 · TL · Turno B', $nomina['Gomez Ana']['puesto']);
+        $this->assertSame('Calidad', $nomina['Laura Diaz']['departamento']);
+        $this->assertSame('Mantenimiento', $nomina['Mansilla Carlos']['departamento']);
+        $this->assertSame('GL · Turno A', $nomina['Mansilla Carlos']['puesto']);
+        $this->assertSame('Sin sector', $nomina['Duran Matias']['departamento']);
+
+        // Ni inactivos, ni cuentas genéricas, ni de prueba.
+        $this->assertArrayNotHasKey('Baja Vieja', $nomina);
+        $this->assertArrayNotHasKey('logistica@sewtech.com', $nomina);
+        $this->assertArrayNotHasKey('Pruebas', $nomina);
+
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => $request->method() === 'GET' && $request->url() === 'http://tablero.test/api/employees');
+    }
+
+    public function test_nomina_suma_los_de_oficina_y_no_repite_a_quien_esta_en_los_dos(): void
+    {
+        $this->nominaFalsa();
+        $sistemas = $this->departamento('Produccion');
+        $gl = $this->usuario('group_leader', ['name' => 'Juan Pérez', 'departamento_id' => $sistemas->id]);
+        $this->usuario('analista', ['name' => 'Sofia Administrativa', 'departamento_id' => $sistemas->id]);
+        Passport::actingAs($gl);
+
+        $nomina = $this->nominaPorNombre();
+
+        // "PEREZ JUAN" del Tablero y "Juan Pérez" del sistema son la misma persona.
+        $this->assertArrayNotHasKey('Juan Pérez', $nomina);
+        $this->assertSame($gl->id, $nomina['Perez Juan']['user_id']);
+
+        $this->assertSame(
+            ['legajo' => null, 'user_id' => User::where('name', 'Sofia Administrativa')->value('id'), 'nombre' => 'Sofia Administrativa', 'puesto' => 'Analista', 'departamento' => 'Producción', 'origen' => 'oficina'],
+            $nomina['Sofia Administrativa']
+        );
+    }
+
+    public function test_si_el_tablero_no_responde_quedan_los_de_oficina_con_un_aviso(): void
+    {
+        config(['hhee.nomina.tablero_api' => 'http://tablero.test/api', 'hhee.nomina.cache_minutos' => 0]);
+        Http::fake(['tablero.test/*' => Http::response('caído', 500)]);
+        Passport::actingAs($this->usuario('group_leader', ['name' => 'Gl Oficina']));
+
+        $respuesta = $this->getJson('/api/hhee/nomina')->assertStatus(200);
+
+        $respuesta->assertJsonPath('disponible', true);
+        $respuesta->assertJsonCount(1, 'avisos');
+        $this->assertSame(['Gl Oficina'], collect($respuesta->json('empleados'))->pluck('nombre')->all());
+    }
+
+    public function test_lo_del_tablero_se_cachea(): void
+    {
+        $this->nominaFalsa();
+        config(['hhee.nomina.cache_minutos' => 10]);
         Passport::actingAs($this->usuario('group_leader'));
 
-        $this->getJson('/api/hhee/nomina')
-            ->assertStatus(200)
-            ->assertJson(['disponible' => false, 'empleados' => []]);
+        $this->getJson('/api/hhee/nomina')->assertStatus(200);
+        $this->getJson('/api/hhee/nomina')->assertStatus(200);
+
+        Http::assertSentCount(1);
     }
 
     public function test_nomina_solo_para_quien_puede_cargar(): void

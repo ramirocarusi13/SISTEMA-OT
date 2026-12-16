@@ -139,8 +139,9 @@ const ModalCrearSolicitudHhee = ({
     const [filas, setFilas] = useState([nuevaFilaVacia()]);
     const [guardando, setGuardando] = useState(null); // null | 'borrador' | 'enviar'
 
-    // Nómina de RRHH (para "Agregar desde nómina" y las sugerencias del nombre).
-    const [nomina, setNomina] = useState({ disponible: true, empleados: [] });
+    // Nómina (members del Tablero Asistencias + personal de oficina), para
+    // "Agregar desde nómina" y las sugerencias del nombre.
+    const [nomina, setNomina] = useState({ disponible: true, avisos: [], empleados: [] });
     const [nominaCargando, setNominaCargando] = useState(false);
     const [nominaOpen, setNominaOpen] = useState(false);
 
@@ -155,7 +156,9 @@ const ModalCrearSolicitudHhee = ({
         setNominaCargando(true);
         fetchNominaHhee().then(({ ok, data }) => {
             if (cancelado) return;
-            setNomina(ok && data ? { disponible: !!data.disponible, empleados: data.empleados || [] } : { disponible: false, empleados: [] });
+            setNomina(ok && data
+                ? { disponible: !!data.disponible, avisos: data.avisos || [], empleados: data.empleados || [] }
+                : { disponible: false, avisos: [], empleados: [] });
             setNominaCargando(false);
         });
         return () => { cancelado = true; };
@@ -251,11 +254,12 @@ const ModalCrearSolicitudHhee = ({
         setFilas((prev) => prev.map((fila) => (fila.key === key ? { ...fila, nombre, user_id: userId, legajo } : fila)));
     };
 
-    // Sugerencias del nombre: nómina de RRHH (con legajo) + usuarios del
-    // sistema. Si ambas vienen vacías, el campo sigue siendo texto libre.
+    // Sugerencias del nombre: nómina (Tablero + oficina, con su usuario del
+    // sistema si lo tiene) + usuarios del sistema que no estén en ella. Si
+    // todo viene vacío, el campo sigue siendo texto libre.
     const opcionesEmpleados = useMemo(() => {
         const deNomina = nomina.empleados.map((e, i) => ({
-            key: `n-${e.legajo || i}-${e.nombre}`,
+            key: `n-${e.legajo || e.user_id || i}-${e.nombre}`,
             value: e.nombre,
             label: (
                 <span>
@@ -264,11 +268,12 @@ const ModalCrearSolicitudHhee = ({
                 </span>
             ),
             legajo: e.legajo || null,
-            id: null,
+            id: e.user_id || null,
         }));
         const nombresNomina = new Set(nomina.empleados.map((e) => e.nombre.toLowerCase()));
+        const usuariosNomina = new Set(nomina.empleados.map((e) => e.user_id).filter(Boolean));
         const deUsuarios = usuarios
-            .filter((u) => !nombresNomina.has((u.name || '').toLowerCase()))
+            .filter((u) => !usuariosNomina.has(u.id) && !nombresNomina.has((u.name || '').toLowerCase()))
             .map((u) => ({ key: `u-${u.id}`, value: u.name, label: u.name, id: u.id, legajo: null }));
         return [...deNomina, ...deUsuarios];
     }, [nomina.empleados, usuarios]);
@@ -732,7 +737,7 @@ const ModalCrearSolicitudHhee = ({
                                                 placeholder="Elegí de la lista o escribí el nombre"
                                                 maxLength={150}
                                                 suffix={fila.legajo ? (
-                                                    <Tooltip title={`Nómina RRHH · legajo ${fila.legajo}`}>
+                                                    <Tooltip title={`Nómina · legajo ${fila.legajo}`}>
                                                         <IdcardOutlined className="hhee-input-icono-vinculado" />
                                                     </Tooltip>
                                                 ) : fila.user_id ? (
@@ -855,6 +860,7 @@ const ModalCrearSolicitudHhee = ({
                 empleados={nomina.empleados}
                 cargando={nominaCargando}
                 disponible={nomina.disponible}
+                avisos={nomina.avisos}
                 sectorSugerido={sector}
                 motivos={motivos}
                 legajosCargados={filas.map((f) => f.legajo)}

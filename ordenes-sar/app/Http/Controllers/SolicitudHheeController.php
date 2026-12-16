@@ -76,8 +76,9 @@ class SolicitudHheeController extends Controller
     }
 
     /**
-     * Nómina de personal (APP-RRHH, solo lectura) para la carga masiva por
-     * sector: { disponible, empleados: [{legajo, nombre, puesto, departamento}] }.
+     * Nómina de personal (members del Tablero Asistencias + usuarios de
+     * oficina del sistema) para la carga masiva por sector:
+     * { disponible, avisos, empleados: [{legajo, user_id, nombre, puesto, departamento, origen}] }.
      * Solo para quien puede cargar solicitudes. Ver App\Support\HheeNomina.
      */
     public function nomina()

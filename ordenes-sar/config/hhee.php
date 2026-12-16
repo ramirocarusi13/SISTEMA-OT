@@ -198,20 +198,23 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Nómina (APP-RRHH, solo lectura)
+    | Nómina (ver App\Support\HheeNomina)
     |--------------------------------------------------------------------------
     |
-    | Conexión de config/database.php desde donde se lee la nómina de
-    | empleados (tablas employees + departments de SAR_RRHH2) y minutos de
-    | cache para no pegarle a esa base en cada apertura del formulario.
+    | Members: API del Tablero Asistencias (la de 192.168.8.16:8011/production),
+    | GET /employees, SOLO LECTURA. Oficina: usuarios del Sistema OT. Lo del
+    | Tablero se cachea unos minutos para no pegarle en cada apertura del form.
+    | Si desde el contenedor no llega a la IP, usar
+    | HHEE_TABLERO_API=http://host.docker.internal:6565/api en el .env.
     |
     */
 
     'nomina' => [
-        'conexion' => env('HHEE_NOMINA_CONEXION', 'rrhh'),
+        'tablero_api' => env('HHEE_TABLERO_API', 'http://192.168.8.16:6565/api'),
+        'timeout' => (int) env('HHEE_TABLERO_TIMEOUT', 10),
         'cache_minutos' => (int) env('HHEE_NOMINA_CACHE_MINUTOS', 10),
-        // estado_actual de employees que se consideran "en nómina".
-        'estados_activos' => ['Activo'],
+        // Cuentas de prueba del Tablero que no son personas.
+        'excluir' => ['PRUEBAS', 'PRUEBA', 'TEST'],
     ],
 
     /*
